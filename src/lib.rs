@@ -85,10 +85,11 @@ fn repositories(request: &Map<String, Value>) -> Result<Value> {
             ("full_name", "full_name"),
             ("html_url", "url"),
             ("clone_url", "clone_url"),
-            ("created_at", "created_at"),
-            ("updated_at", "updated_at"),
         ] {
             result.insert(target.into(), json!(text(field(repo, source)?)?));
+        }
+        for key in ["created_at", "updated_at"] {
+            result.insert(key.into(), nullable_text(field(repo, key)?)?);
         }
         for (source, target) in [
             ("id", "id"),
@@ -145,9 +146,10 @@ fn featured(request: &Map<String, Value>) -> Result<Value> {
     // Validate before comparing, so malformed data cannot panic across the FFI.
     for repo in &repos {
         count(field(repo, "stars")?)?;
-        for key in ["name", "url", "updated_at"] {
+        for key in ["name", "url"] {
             text(field(repo, key)?)?;
         }
+        nullable_text(field(repo, "updated_at")?)?;
         nullable_text(field(repo, "description")?)?;
         nullable_text(field(repo, "language")?)?;
         topics(field(repo, "topics")?)?;

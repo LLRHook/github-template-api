@@ -36,6 +36,8 @@ requests, pagination, query validation, cache keys/expiry, README decoding, and
 pinned-repository formatting. GitHub supplies the requested REST sort order; Rust
 preserves it across pages. Featured ranking is stable by stars, then activity,
 descending. No performance improvement is claimed by this language change.
+Nullable GitHub timestamps are returned unchanged, including a null
+`last_updated` in featured responses when the source date is unknown.
 
 ### 2. Configure Environment
 

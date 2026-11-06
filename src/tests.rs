@@ -54,6 +54,26 @@ fn missing_description_is_distinct_from_explicit_null() {
 }
 
 #[test]
+fn nullable_dates_survive_normalization_and_stable_featured_projection() {
+    for key in ["created_at", "updated_at", "pushed_at"] {
+        let mut first = repo("first");
+        let mut second = repo("second");
+        first[key] = Value::Null;
+        second[key] = Value::Null;
+        let normalized = normalize(json!([first, second]));
+        assert!(normalized[0][key].is_null());
+        let result = execute(json!({
+            "operation": "featured", "repositories": normalized, "limit": 2,
+        }));
+        assert_eq!(result["data"][0]["name"], "first");
+        assert_eq!(result["data"][1]["name"], "second");
+        if key == "updated_at" {
+            assert!(result["data"][0]["last_updated"].is_null());
+        }
+    }
+}
+
+#[test]
 fn language_filters_ignore_case_whitespace_duplicates_and_empty_entries() {
     let mut null_language = repo("none");
     null_language["language"] = Value::Null;
@@ -108,6 +128,8 @@ fn malformed_repository_rows_are_atomic_sanitized_errors() {
         ("topics", Value::Null),
         ("topics", json!([2])),
         ("pushed_at", json!(true)),
+        ("created_at", json!(1)),
+        ("updated_at", json!({})),
         ("archived", json!("true")),
         ("stargazers_count", json!(1.2)),
     ] {

@@ -105,6 +105,23 @@ class NativeParityTests(unittest.TestCase):
         self.assertEqual([result[0]['name'] for result in results],
                          [f'parallel-{i}-世界' for i in range(100)])
 
+    def test_nullable_dates_preserve_original_projection_and_featured_ranking(self):
+        for field in ('created_at', 'updated_at', 'pushed_at'):
+            fixtures = [dict(repository('first'), **{field: None}),
+                        dict(repository('second'), **{field: None})]
+            with self.subTest(field=field):
+                normalized = self.processor.process(
+                    'repositories', fixtures, filter_forks=True, languages=[],
+                )
+                self.assertEqual(normalized, legacy_repositories(fixtures))
+                self.assertEqual(self.processor.process('featured', normalized, limit=2),
+                                 legacy_featured(normalized, 2))
+        fixtures = [dict(repository('unknown', stars=1), updated_at=None),
+                    repository('known', stars=2)]
+        normalized = legacy_repositories(fixtures)
+        self.assertEqual(self.processor.process('featured', normalized, limit=2),
+                         legacy_featured(normalized, 2))
+
     def test_invalid_native_inputs_are_safe_errors(self):
         cases = (
             dict(operation='unknown', repositories=[]),
@@ -159,6 +176,20 @@ class NativeParityTests(unittest.TestCase):
 
 
 class NativeAPIIntegrationTests(APITestCase):
+    def test_nullable_dates_succeed_on_repository_and_featured_routes(self):
+        for field in ('created_at', 'updated_at', 'pushed_at'):
+            fixture = dict(repository('nullable'), **{field: None})
+            self.get.return_value = github_response([fixture])
+            with self.subTest(field=field, route='repositories'):
+                response = self.client.get('/api/repositories?force_refresh=true')
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json()['repositories'], legacy_repositories([fixture]))
+            with self.subTest(field=field, route='featured'):
+                response = self.client.get('/api/featured')
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json()['featured_repositories'],
+                                 legacy_featured(legacy_repositories([fixture]), 6))
+
     def test_all_pages_use_one_native_batch_and_keep_the_configured_github_endpoint(self):
         self.get.side_effect = [
             github_response([repository('one')], headers={
