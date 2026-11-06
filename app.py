@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 from datetime import datetime, timedelta
 import logging
 from threading import Lock
+from repository_processor import RepositoryProcessor, RepositoryProcessingError
 
 # Load environment variables
 load_dotenv()
@@ -34,6 +35,9 @@ repo_cache = {
 }
 repo_cache_lock = Lock()
 
+# Required, in-process Rust library. Build before starting any Flask/Gunicorn worker.
+repository_processor = RepositoryProcessor()
+
 
 class GitHubAPIError(Exception):
     """An upstream failure with a safe, client-facing message."""
@@ -41,6 +45,14 @@ class GitHubAPIError(Exception):
     def __init__(self, message, status_code=502):
         super().__init__(message)
         self.status_code = status_code
+
+
+def process_repository_data(operation, repositories, **options):
+    """Keep native validation failures on the existing safe upstream-error contract."""
+    try:
+        return repository_processor.process(operation, repositories, **options)
+    except RepositoryProcessingError as exc:
+        raise GitHubAPIError('Invalid response from GitHub') from exc
 
 
 class GitHubService:
@@ -97,50 +109,21 @@ class GitHubService:
             'per_page': 100,
             'page': 1,
         }
-        languages = {lang.strip().lower() for lang in filter_languages or [] if lang.strip()}
-        filtered_repos = []
+        repositories = []
         while True:
             response, repos = self._request_json(
                 requests.get, url, expected_type=list, headers=self.headers, params=params.copy()
             )
-            for repo in repos:
-                # Skip forks if requested
-                if filter_forks and repo.get('fork', False):
-                    continue
-                
-                # Filter by languages if specified
-                if languages:
-                    repo_language = (repo.get('language') or '').lower()
-                    if repo_language not in languages:
-                        continue
-                
-                # Extract relevant information
-                repo_data = {
-                    'id': repo['id'],
-                    'name': repo['name'],
-                    'full_name': repo['full_name'],
-                    'description': repo.get('description', ''),
-                    'url': repo['html_url'],
-                    'clone_url': repo['clone_url'],
-                    'language': repo.get('language'),
-                    'stars': repo['stargazers_count'],
-                    'forks': repo['forks_count'],
-                    'created_at': repo['created_at'],
-                    'updated_at': repo['updated_at'],
-                    'pushed_at': repo['pushed_at'],
-                    'topics': repo.get('topics', []),
-                    'is_private': repo['private'],
-                    'homepage': repo.get('homepage'),
-                    'archived': repo.get('archived', False)
-                }
-                
-                filtered_repos.append(repo_data)
-            
+            repositories.extend(repos)
             if 'next' not in response.links:
                 break
             # Keep credentials on the configured GitHub endpoint, even if a Link URL is unexpected.
             params['page'] += 1
-        return filtered_repos
+        # Normalize the complete batch once; errors on any page never cache partial data.
+        return process_repository_data(
+            'repositories', repositories, filter_forks=filter_forks,
+            languages=list(filter_languages or []),
+        )
     
     def get_repository_languages(self, repo_name):
         """Get programming languages used in a specific repository"""
@@ -540,26 +523,11 @@ def get_featured_repositories():
         # Get all repositories
         repos = github_service.fetch_repositories(filter_forks=True, sort='updated')
         
-        # Sort by stars and recent activity for featured display
-        featured_repos = sorted(
-            repos, 
-            key=lambda r: (r['stars'], r['updated_at']), 
-            reverse=True
-        )[:limit]
-        
-        # Format for website display
-        formatted_repos = []
-        for repo in featured_repos:
-            formatted_repos.append({
-                'name': repo['name'],
-                'description': repo['description'] or 'No description available',
-                'url': repo['url'],
-                'language': repo['language'],
-                'stars': repo['stars'],
-                'topics': repo['topics'][:5],  # Limit topics for display
-                'last_updated': repo['updated_at']
-            })
-        
+        # Rust owns stable ranking, limiting, and the website response projection.
+        # Python accepts arbitrarily large positive query integers; cap only at
+        # the batch length before crossing the native unsigned-integer boundary.
+        formatted_repos = process_repository_data('featured', repos, limit=min(limit, len(repos)))
+
         return jsonify({
             'featured_repositories': formatted_repos,
             'count': len(formatted_repos)

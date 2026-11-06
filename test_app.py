@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import socket
 import unittest
 from datetime import datetime, timedelta
@@ -12,7 +13,11 @@ from unittest.mock import patch
 import requests
 from urllib3.exceptions import ReadTimeoutError
 
-import app as api
+# Import with synthetic configuration and no .env access, even on a configured host.
+with patch('dotenv.load_dotenv', return_value=False), patch.dict(os.environ, {
+    'GITHUB_TOKEN': 'test-token', 'GITHUB_USERNAME': 'octocat',
+}):
+    import app as api
 
 
 def github_response(payload, status=200, headers=None):

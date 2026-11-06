@@ -39,4 +39,7 @@ ENV/
 
 # OS
 .DS_Store
-Thumbs.db 
+Thumbs.db
+
+# Rust build outputs (the staged native library is under build/)
+/target/

@@ -1,6 +1,6 @@
 # GitHub Template API
 
-A Flask-based API service for fetching GitHub repositories to template website sections with your project portfolio.
+A Flask-based API service for fetching GitHub repositories to template website sections with your project portfolio. A required Rust library processes repository batches in the API worker.
 
 ## 🚀 Quick Start
 
@@ -17,7 +17,25 @@ source venv/bin/activate  # On Windows: venv\Scripts\activate
 
 # Install dependencies
 pip install -r requirements.txt
+
+# With Rust 1.85+ and a native linker installed, build the required processor
+python scripts/build_processor.py
 ```
+
+The build uses `Cargo.lock` and stages the native library in `build/native/`.
+Build on the same OS and architecture as the Python runtime. Rebuild after changing
+Rust sources, and build before starting Flask or Gunicorn workers. Startup fails
+with a build instruction if the library is missing or incompatible; there is no
+Python processing fallback and no runtime compilation. `CARGO_TARGET_DIR` may point
+to an existing Cargo cache; the build script stages Cargo's reported artifact.
+
+Rust owns REST repository filtering and response normalization, plus featured
+ranking, limiting, and display projection. Calls process a complete batch in the
+worker, without a subprocess or a separate service. Python retains HTTP/GraphQL
+requests, pagination, query validation, cache keys/expiry, README decoding, and
+pinned-repository formatting. GitHub supplies the requested REST sort order; Rust
+preserves it across pages. Featured ranking is stable by stars, then activity,
+descending. No performance improvement is claimed by this language change.
 
 ### 2. Configure Environment
 
@@ -124,7 +142,9 @@ Errors use a JSON object with an `error` field:
 - `404`: GitHub could not find the requested resource. A missing README retains the
   `repository`, `readme: null`, and `message` response fields.
 - `502`: GitHub returned an HTTP, GraphQL, or invalid JSON/content error, or the
-  connection failed. Upstream errors are not returned as successful empty results.
+  connection failed. Malformed repository rows are rejected atomically with
+  `Invalid response from GitHub`, without exposing their fields or caching a partial
+  result. Upstream errors are not returned as successful empty results.
 - `504`: A request to GitHub timed out, including while reading the response body
   after receiving headers.
 
@@ -270,38 +290,61 @@ The API includes built-in caching to avoid hitting GitHub's rate limits:
 
 ## Testing
 
-Run the offline regression suite after installing `requirements.txt`:
+Run the offline regression suite after installing `requirements.txt` and building
+the native library:
 
 ```bash
-python -m unittest discover -v
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --all -- --check
+python scripts/build_processor.py
+python -m unittest test_app test_repository_processor -v
+python -m compileall -q app.py repository_processor.py scripts/build_processor.py test_app.py test_repository_processor.py
 ```
 
 The tests use Flask's test client and mock GitHub HTTP responses. They require no
-GitHub credentials or running server. `test_github_api.py` remains an optional
-interactive integration script for checking a configured live service.
+GitHub credentials or running API server, and disable `.env` loading. Transport
+regressions use an ephemeral loopback HTTP fixture. Native tests compare successful
+responses with the original Python contract and exercise malformed data, stable
+ties, Unicode, large integers, concurrent calls, and allocation release. The explicit
+module list keeps `test_github_api.py`, the optional live diagnostic script, out of
+offline test collection.
 
 ## 🚀 Deployment
 
 ### Using Gunicorn (Production)
 
 ```bash
+python scripts/build_processor.py
 gunicorn -w 4 -b 0.0.0.0:5000 app:app
 ```
 
 ### Docker
 
 ```dockerfile
-FROM python:3.9-slim
+FROM rust:1-slim-bookworm AS processor
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo build --release --locked
+
+FROM python:3.13-slim-bookworm
 
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY . .
+COPY app.py repository_processor.py ./
+COPY --from=processor /build/target/release/librepository_processor.so ./build/native/librepository_processor.so
 EXPOSE 5000
 
 CMD ["gunicorn", "-w", "4", "-b", "0.0.0.0:5000", "app:app"]
 ```
+
+The example builds Rust and runs Python on matching Debian bases. It copies only
+application code and the native library into the runtime image, keeping local
+configuration and credentials out. Build the image for its deployment architecture;
+container execution is separate from the offline native/API tests above.
 
 ### Environment Variables for Production
 
