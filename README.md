@@ -1,6 +1,6 @@
 # GitHub Template API
 
-A Flask-based API service for fetching GitHub repositories to template website sections with your project portfolio.
+A Flask-based API service for fetching GitHub repositories to template website sections with your project portfolio. A required Rust library processes repository batches in the API worker.
 
 ## 🚀 Quick Start
 
@@ -17,7 +17,27 @@ source venv/bin/activate  # On Windows: venv\Scripts\activate
 
 # Install dependencies
 pip install -r requirements.txt
+
+# With Rust 1.85+ and a native linker installed, build the required processor
+python scripts/build_processor.py
 ```
+
+The build uses `Cargo.lock` and stages the native library in `build/native/`.
+Build on the same OS and architecture as the Python runtime. Rebuild after changing
+Rust sources, and build before starting Flask or Gunicorn workers. Startup fails
+with a build instruction if the library is missing or incompatible; there is no
+Python processing fallback and no runtime compilation. `CARGO_TARGET_DIR` may point
+to an existing Cargo cache; the build script stages Cargo's reported artifact.
+
+Rust owns REST repository filtering and response normalization, plus featured
+ranking, limiting, and display projection. Calls process a complete batch in the
+worker, without a subprocess or a separate service. Python retains HTTP/GraphQL
+requests, pagination, query validation, cache keys/expiry, README decoding, and
+pinned-repository formatting. GitHub supplies the requested REST sort order; Rust
+preserves it across pages. Featured ranking is stable by stars, then activity,
+descending. No performance improvement is claimed by this language change.
+Nullable GitHub timestamps are returned unchanged, including a null
+`last_updated` in featured responses when the source date is unknown.
 
 ### 2. Configure Environment
 
@@ -69,13 +89,17 @@ GET /api/repositories
 - `include_forks` (boolean): Include forked repositories (default: false)
 - `languages` (string): Comma-separated list of languages to filter by
 - `sort` (string): Sort order - `updated`, `created`, `pushed`, `full_name` (default: updated)
-- `limit` (integer): Maximum number of repositories to return
+- `limit` (positive integer): Maximum number of repositories to return
 - `force_refresh` (boolean): Force refresh of cached data (default: false)
 
 **Example:**
 ```bash
 curl "http://localhost:5000/api/repositories?limit=10&languages=Python,JavaScript"
 ```
+
+Language filters ignore case, surrounding whitespace, and empty comma-separated entries.
+Repository results include all GitHub pages before applying filters and the optional limit.
+The `cached` response field is `true` only when that request was served from the cache.
 
 ### Get Pinned Repositories
 ```
@@ -97,7 +121,7 @@ GET /api/featured
 Returns top repositories optimized for website display (based on stars and activity).
 
 **Query Parameters:**
-- `limit` (integer): Number of featured repositories (default: 6)
+- `limit` (positive integer): Number of featured repositories (default: 6)
 
 **Example:**
 ```bash
@@ -110,6 +134,25 @@ GET /api/repositories/{repo_name}/languages
 ```
 
 Returns programming languages used in a specific repository.
+
+### Error Responses
+
+Errors use a JSON object with an `error` field:
+
+- `400`: Invalid `limit`, `sort`, or boolean query parameter. Boolean parameters accept
+  `true` and `false`, case-insensitively. Invalid requests do not call GitHub.
+- `404`: GitHub could not find the requested resource. A missing README retains the
+  `repository`, `readme: null`, and `message` response fields.
+- `502`: GitHub returned an HTTP, GraphQL, or invalid JSON/content error, or the
+  connection failed. Malformed repository rows are rejected atomically with
+  `Invalid response from GitHub`, without exposing their fields or caching a partial
+  result. Upstream errors are not returned as successful empty results.
+- `504`: A request to GitHub timed out, including while reading the response body
+  after receiving headers.
+
+Each GitHub request uses a 3.05-second connection timeout and a 10-second read
+timeout. These apply to each network request, including each repository page;
+the read timeout measures inactivity rather than the total response duration.
 
 ## 📋 Response Format
 
@@ -240,31 +283,70 @@ function FeaturedProjects() {
 
 The API includes built-in caching to avoid hitting GitHub's rate limits:
 - Cache duration: 30 minutes
+- The cache holds one query result, keyed by fork inclusion, normalized language
+  filters, and sort order. A different query replaces the entry; limits are applied
+  after reading the cached result. Empty results are cached too.
 - Force refresh: Use `force_refresh=true` parameter
+- Failed refreshes leave the last successful cache entry intact
 - In production: Consider using Redis for distributed caching
+
+## Testing
+
+Run the offline regression suite after installing `requirements.txt` and building
+the native library:
+
+```bash
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --all -- --check
+python scripts/build_processor.py
+python -m unittest test_app test_repository_processor -v
+python -m compileall -q app.py repository_processor.py scripts/build_processor.py test_app.py test_repository_processor.py
+```
+
+The tests use Flask's test client and mock GitHub HTTP responses. They require no
+GitHub credentials or running API server, and disable `.env` loading. Transport
+regressions use an ephemeral loopback HTTP fixture. Native tests compare successful
+responses with the original Python contract and exercise malformed data, stable
+ties, Unicode, large integers, concurrent calls, and allocation release. The explicit
+module list keeps `test_github_api.py`, the optional live diagnostic script, out of
+offline test collection.
 
 ## 🚀 Deployment
 
 ### Using Gunicorn (Production)
 
 ```bash
+python scripts/build_processor.py
 gunicorn -w 4 -b 0.0.0.0:5000 app:app
 ```
 
 ### Docker
 
 ```dockerfile
-FROM python:3.9-slim
+FROM rust:1-slim-bookworm AS processor
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo build --release --locked
+
+FROM python:3.13-slim-bookworm
 
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY . .
+COPY app.py repository_processor.py ./
+COPY --from=processor /build/target/release/librepository_processor.so ./build/native/librepository_processor.so
 EXPOSE 5000
 
 CMD ["gunicorn", "-w", "4", "-b", "0.0.0.0:5000", "app:app"]
 ```
+
+The example builds Rust and runs Python on matching Debian bases. It copies only
+application code and the native library into the runtime image, keeping local
+configuration and credentials out. Build the image for its deployment architecture;
+container execution is separate from the offline native/API tests above.
 
 ### Environment Variables for Production
 
@@ -300,4 +382,4 @@ The API includes caching to help manage rate limits effectively.
 
 ## 📄 License
 
-This project is licensed under the MIT License. 
+This project is licensed under the MIT License.
