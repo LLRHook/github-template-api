@@ -6,9 +6,11 @@ A Flask-based API service for fetching GitHub repositories to template website s
 
 ### 1. Clone and Setup
 
+Use Python 3.10 or later. The offline suite runs with Python 3.13.
+
 ```bash
 # Clone the repository (if you haven't already)
-git clone <your-repo-url>
+git clone https://github.com/LLRHook/github-template-api.git
 cd github-template-api
 
 # Create virtual environment
@@ -21,19 +23,13 @@ pip install -r requirements.txt
 
 ### 2. Configure Environment
 
-Create a `.env` file from the example:
-
-```bash
-cp .env.example .env
-```
-
-Edit `.env` with your GitHub credentials:
+Create a local `.env` file for the portfolio account.
 
 ```env
 GITHUB_TOKEN=your_github_personal_access_token
 GITHUB_USERNAME=your_github_username
-FLASK_ENV=development
-FLASK_DEBUG=True
+PORT=5001
+FLASK_DEBUG=False
 ```
 
 ### 3. Get GitHub Personal Access Token
@@ -49,7 +45,11 @@ FLASK_DEBUG=True
 python app.py
 ```
 
-The API will be available at `http://localhost:5000`
+The API will be available at `http://localhost:5001`
+
+## Offline tests
+
+Run `python -m unittest discover -s tests -v` after installing the requirements. The fixtures use synthetic responses and require no account. The cache lives inside each worker process. A forced refresh updates only the worker that serves it.
 
 ## 📡 API Endpoints
 
@@ -69,12 +69,13 @@ GET /api/repositories
 - `include_forks` (boolean): Include forked repositories (default: false)
 - `languages` (string): Comma-separated list of languages to filter by
 - `sort` (string): Sort order - `updated`, `created`, `pushed`, `full_name` (default: updated)
+- `direction` (string): Sort direction - `desc`, `asc` (default: desc)
 - `limit` (integer): Maximum number of repositories to return
 - `force_refresh` (boolean): Force refresh of cached data (default: false)
 
 **Example:**
 ```bash
-curl "http://localhost:5000/api/repositories?limit=10&languages=Python,JavaScript"
+curl "http://localhost:5001/api/repositories?limit=10&languages=Python,JavaScript"
 ```
 
 ### Get Pinned Repositories
@@ -86,7 +87,7 @@ Returns your pinned repositories - the ones you've specifically chosen to showca
 
 **Example:**
 ```bash
-curl "http://localhost:5000/api/pinned"
+curl "http://localhost:5001/api/pinned"
 ```
 
 ### Get Featured Repositories
@@ -98,10 +99,11 @@ Returns top repositories optimized for website display (based on stars and activ
 
 **Query Parameters:**
 - `limit` (integer): Number of featured repositories (default: 6)
+- `force_refresh` (boolean): Force refresh of cached data (default: false)
 
 **Example:**
 ```bash
-curl "http://localhost:5000/api/featured?limit=4"
+curl "http://localhost:5001/api/featured?limit=4"
 ```
 
 ### Get Repository Languages
@@ -143,7 +145,7 @@ Returns programming languages used in a specific repository.
 // Fetch featured repositories for your website
 async function loadFeaturedProjects() {
   try {
-    const response = await fetch('http://localhost:5000/api/featured?limit=6');
+    const response = await fetch('http://localhost:5001/api/featured?limit=6');
     const data = await response.json();
     
     const projectsContainer = document.getElementById('projects');
@@ -183,7 +185,7 @@ function FeaturedProjects() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    fetch('http://localhost:5000/api/featured?limit=6')
+    fetch('http://localhost:5001/api/featured?limit=6')
       .then(res => res.json())
       .then(data => {
         setProjects(data.featured_repositories);
@@ -234,13 +236,17 @@ function FeaturedProjects() {
 - `GITHUB_USERNAME`: Your GitHub username
 - `FLASK_ENV`: Flask environment (development/production)
 - `FLASK_DEBUG`: Enable Flask debug mode (True/False)
-- `PORT`: Port to run the server on (default: 5000)
+- `PORT`: Port to run the server on (default: 5001)
+- `GITHUB_API_TIMEOUT`: Upstream GitHub HTTP timeout in seconds (default: 10)
+- `GITHUB_MAX_PAGES`: Maximum repository pages fetched per refresh (default: 20)
+- `CACHE_TTL_SECONDS`: In-memory cache TTL in seconds (default: 1800)
 
 ### Caching
 
 The API includes built-in caching to avoid hitting GitHub's rate limits:
-- Cache duration: 30 minutes
-- Force refresh: Use `force_refresh=true` parameter
+- Canonical repository snapshot: all owner repository pages are fetched once and cached for 30 minutes (`CACHE_TTL_SECONDS`), then filtered and sorted in memory for `/api/repositories` and `/api/featured` (including empty results)
+- Pinned repositories (`/api/pinned`) are cached with the same TTL
+- Force refresh: Use `force_refresh=true` parameter on `/api/repositories`, `/api/featured`, or `/api/pinned`
 - In production: Consider using Redis for distributed caching
 
 ## 🚀 Deployment
@@ -248,22 +254,22 @@ The API includes built-in caching to avoid hitting GitHub's rate limits:
 ### Using Gunicorn (Production)
 
 ```bash
-gunicorn -w 4 -b 0.0.0.0:5000 app:app
+gunicorn -w 4 -b 0.0.0.0:5001 app:app
 ```
 
 ### Docker
 
 ```dockerfile
-FROM python:3.9-slim
+FROM python:3.13-slim
 
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
 COPY . .
-EXPOSE 5000
+EXPOSE 5001
 
-CMD ["gunicorn", "-w", "4", "-b", "0.0.0.0:5000", "app:app"]
+CMD ["gunicorn", "-w", "4", "-b", "0.0.0.0:5001", "app:app"]
 ```
 
 ### Environment Variables for Production
@@ -300,4 +306,4 @@ The API includes caching to help manage rate limits effectively.
 
 ## 📄 License
 
-This project is licensed under the MIT License. 
+This project is licensed under the MIT License.
