@@ -1,0 +1,11 @@
+*
+!Dockerfile
+!requirements.txt
+!app.py
+!portfolio.py
+!snapshot.py
+!templates/
+templates/*
+!templates/portfolio.html
+.env
+.env.*
