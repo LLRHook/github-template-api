@@ -1,6 +1,7 @@
 # GitHub Template API
 
-A Flask-based API service for fetching GitHub repositories to template website sections with your project portfolio.
+Turn a public GitHub profile into a small JSON feed or a printable, self-contained project page.
+Hand-pick the order or let recent activity break ties between equally starred projects.
 
 ## 🚀 Quick Start
 
@@ -26,32 +27,46 @@ pip install -r requirements.txt
 Create a local `.env` file for the portfolio account.
 
 ```env
-GITHUB_TOKEN=your_github_personal_access_token
 GITHUB_USERNAME=your_github_username
 PORT=5001
 FLASK_DEBUG=False
 ```
 
-### 3. Get GitHub Personal Access Token
+This uses the [public repository listing](https://docs.github.com/en/rest/repos/repos#list-repositories-for-a-user). A username is enough for the project page. If you need GraphQL profile pins, configure an optional server-side `GITHUB_TOKEN` limited to public read access.
 
-1. Go to [GitHub Settings > Developer settings > Personal access tokens](https://github.com/settings/tokens)
-2. Click "Generate new token (classic)"
-3. Select scopes: `public_repo` (for public repositories)
-4. Copy the token and add it to your `.env` file
-
-### 4. Run the API
+### 3. Run the API
 
 ```bash
 python app.py
 ```
 
-The API will be available at `http://localhost:5001`
+Visit [your project page](http://localhost:5001/api/portfolio?format=html) or save it for a static host.
+
+```bash
+curl -fS "http://localhost:5001/api/portfolio?format=html" -o projects.html
+curl -fS "http://localhost:5001/api/portfolio?limit=4"
+```
+
+A saved page works offline. Links open the live GitHub projects. Check the update date and any refresh warning before publishing.
 
 ## Offline tests
 
 Run `python -m unittest discover -s tests -v` after installing the requirements. The fixtures use synthetic responses and require no account. The cache lives inside each worker process. A forced refresh updates only the worker that serves it.
 
 ## 📡 API Endpoints
+
+### Build a portfolio
+
+```http
+GET /api/portfolio
+GET /api/portfolio?select=project-one,project-two&format=html
+```
+
+- Replace the sample names with your own. Include up to 12 distinct names, in display order. Matching ignores case and duplicates keep their first position.
+- Each project must be public, owned by the configured account and have a description. Forks, archives and the account profile repository are skipped. An explicit selection with any unavailable entry returns HTTP 422 so a typo cannot silently drop a project.
+- Omit `select` to get six eligible projects ordered by stars, last push and ID. With a selection the default is its full length. Set `limit` from 0 to 12 to truncate either result.
+- The default JSON has `owner`, `count`, `projects`, `last_updated` and `stale`. Each project has `name`, `url`, `description`, `language` and `stars`. Use `format=html` for a complete page without scripts or remote assets.
+- Fresh replies include an ETag. Send it back as `If-None-Match` on the same URL to receive a bodyless 304 when unchanged. Stale replies show the last complete snapshot, bypass HTTP caches and carry no validator. An incomplete first fetch returns 502. Invalid arguments return 400.
 
 ### Health Check
 ```
@@ -83,7 +98,7 @@ curl "http://localhost:5001/api/repositories?limit=10&languages=Python,JavaScrip
 GET /api/pinned
 ```
 
-Returns your pinned repositories - the ones you've specifically chosen to showcase on your GitHub profile. **This is the best endpoint for portfolio websites!**
+Returns the public projects pinned on your GitHub profile. This endpoint returns 503 if the optional token is missing.
 
 **Example:**
 ```bash
@@ -225,9 +240,8 @@ function FeaturedProjects() {
 
 ### Environment Variables
 
-- `GITHUB_TOKEN`: Your GitHub personal access token
+- `GITHUB_TOKEN` is optional for public REST requests and required for profile pins.
 - `GITHUB_USERNAME`: Your GitHub username
-- `FLASK_ENV`: Flask environment (development/production)
 - `FLASK_DEBUG`: Enable Flask debug mode (True/False)
 - `PORT`: Port to run the server on (default: 5001)
 - `GITHUB_API_TIMEOUT`: Upstream GitHub HTTP timeout in seconds (default: 10)
@@ -238,43 +252,31 @@ function FeaturedProjects() {
 
 ### Snapshot behavior
 
-`/api/repositories` and `/api/featured` share one complete public owner list. Filtering, sorting, fork selection and limits run after lookup. `/api/pinned` has a separate snapshot of the configured profile's public pins. Empty lists are valid. Each worker keeps its own snapshots and limits.
+`/api/repositories`, `/api/featured` and `/api/portfolio` share one complete public owner list. Each snapshot stores its own fixed sort orders and name index on first use. Language filters and limits apply when a caller reads the list. `/api/pinned` has a separate snapshot of the configured profile's public pins. Empty lists are valid. Each worker keeps its own snapshots and limits.
 
 - **Refreshes** share one upstream fetch per snapshot when callers overlap. Ordinary reads can keep using a fresh list during a forced refresh. While fresh, `force_refresh=true` allows two extra fetches per rolling 30 seconds. Further calls reuse the snapshot.
 - **Freshness** uses the top-level `last_updated` UTC timestamp of the last complete fetch. `cached` is true for reused results, including callers that joined another refresh. A project's own update date is separate.
-- **Failures** pause retries for 10 seconds, including forced requests. A usable previous snapshot returns HTTP 200 with `stale: true`, `cached: true` and its original timestamp. Failures never extend its lifetime. Without usable data the API returns 502 for upstream errors or 504 for timeouts.
-- **Incomplete pagination** never replaces a snapshot. For compatibility, a cold page cap or repeated page can return HTTP 200 with the available rows, `partial: true`, `cached: false` and `last_updated: null`. These rows are discarded after the request. Check `partial` before displaying a complete list. Stale and partial responses carry `Cache-Control: no-store`.
+- **Failures** pause retries for 10 seconds, including forced requests. A usable previous snapshot returns HTTP 200 with `stale: true` and its original timestamp. The older list endpoints also send `cached: true`. Failures never extend its lifetime. Without usable data the API returns 502 for upstream errors or 504 for timeouts.
+- **Incomplete pagination** never replaces a snapshot. On the older list endpoints, a cold page cap or repeated page can return HTTP 200 with the available rows, `partial: true`, `cached: false` and `last_updated: null`. These rows are discarded after the request. Check `partial` before displaying a complete list. Stale and partial responses carry `Cache-Control: no-store`.
 
 ## 🚀 Deployment
 
 ### Using Gunicorn (Production)
 
 ```bash
-gunicorn -w 4 -b 0.0.0.0:5001 app:app
+gunicorn -w 1 --threads 4 --timeout 45 -b 127.0.0.1:5001 app:app
 ```
+
+One threaded worker shares a single snapshot. Each additional worker maintains its own copies and can fetch a separate set of upstream pages.
 
 ### Docker
 
-```dockerfile
-FROM python:3.13-slim
-
-WORKDIR /app
-COPY requirements.txt .
-RUN pip install -r requirements.txt
-
-COPY . .
-EXPOSE 5001
-
-CMD ["gunicorn", "-w", "4", "-b", "0.0.0.0:5001", "app:app"]
+```bash
+docker build -t github-template-api .
+docker run --rm -p 127.0.0.1:5001:5001 -e GITHUB_USERNAME=your_github_username github-template-api
 ```
 
-### Environment Variables for Production
-
-Make sure to set these in your production environment:
-- `GITHUB_TOKEN`
-- `GITHUB_USERNAME`
-- `FLASK_ENV=production`
-- `FLASK_DEBUG=False`
+The image runs Gunicorn as an unprivileged user. Supply configuration at runtime. The build excludes local environment files, tests and repository metadata.
 
 ## 🔒 Security Notes
 
@@ -286,11 +288,7 @@ Make sure to set these in your production environment:
 
 ## 📈 Rate Limits
 
-GitHub API rate limits:
-- **Authenticated requests**: 5,000 per hour
-- **Unauthenticated requests**: 60 per hour
-
-The API includes caching to help manage rate limits effectively.
+Consult [GitHub's rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) for your access method. Reuse the shared snapshot and keep `force_refresh=true` for explicit refresh requests.
 
 ## 🤝 Contributing
 

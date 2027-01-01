@@ -2,7 +2,7 @@
 
 from collections import deque
 from concurrent.futures import Future, TimeoutError as WaitTimeout
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import threading
 import time
@@ -29,6 +29,24 @@ class Snapshot:
     cached: bool = False
     stale: bool = False
     partial: bool = False
+
+    # replace() shares these indexes only within the same published generation.
+    # Only fixed orderings and one name index are stored. Never cache user filters.
+    _views: dict = field(default_factory=dict, repr=False, compare=False)
+    _view_lock: object = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    def _view(self, name, build):
+        with self._view_lock:
+            if name not in self._views:
+                self._views[name] = build()
+            return self._views[name]
+
+    def ordered(self, name, key, reverse=True):
+        return self._view((name, reverse), lambda: tuple(sorted(self.data, key=key, reverse=reverse)))
+
+    def find_project(self, name):
+        index = self._view('name', lambda: {row['name'].lower(): row for row in self.data})
+        return index.get(name.lower())
 
     def as_tuple(self):
         if self.partial:

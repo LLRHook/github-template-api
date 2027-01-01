@@ -1,6 +1,7 @@
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, make_response, render_template, request
 from flask_cors import CORS
 import base64
+from itertools import islice
 import logging
 import math
 import os
@@ -9,7 +10,8 @@ from urllib.parse import parse_qs, urlsplit
 from dotenv import load_dotenv
 import requests
 
-from snapshot import GitHubAPIError, GitHubTimeoutError, IncompletePagination, TTLCache
+from portfolio import PortfolioChoiceError, parse_selection, select_projects
+from snapshot import GitHubAPIError, GitHubTimeoutError, IncompletePagination, Snapshot, TTLCache
 
 # Load environment variables
 load_dotenv()
@@ -132,8 +134,10 @@ def filter_and_sort_repositories(
     filter_languages=None,
     sort='updated',
     direction='desc',
+    *,
+    limit=None,
 ):
-    """Filter and sort canonical repository records deterministically in memory."""
+    """Project a list or a snapshot. Sort once per generation, then stop at limit."""
     sort_key = (sort or 'updated').strip().lower()
     if sort_key not in VALID_SORTS:
         raise ValueError(
@@ -148,47 +152,33 @@ def filter_and_sort_repositories(
 
     allowed_languages = _normalize_language_filters(filter_languages)
 
-    filtered = []
-    for repo in canonical_repos:
-        if filter_forks and repo.get('is_fork', False):
-            continue
-
-        if allowed_languages is not None:
-            repo_language = (repo.get('language') or '').lower()
-            if repo_language not in allowed_languages:
-                continue
-
-        filtered.append(repo)
-
     reverse = sort_direction == 'desc'
-
     if sort_key == 'full_name':
-        sorted_repos = sorted(
-            filtered,
-            key=lambda r: ((r.get('full_name') or '').lower(), r['id']),
-            reverse=reverse,
-        )
+        def key(row):
+            return ((row.get('full_name') or '').lower(), row['id'])
     else:
-        field_map = {
-            'updated': 'updated_at',
-            'created': 'created_at',
-            'pushed': 'pushed_at',
-        }
-        field = field_map[sort_key]
-        if reverse:
-            sorted_repos = sorted(
-                filtered,
-                key=lambda r: (r.get(field) is not None, r.get(field) or '', r['id']),
-                reverse=True,
-            )
-        else:
-            sorted_repos = sorted(
-                filtered,
-                key=lambda r: (r.get(field) is None, r.get(field) or '', r['id']),
-                reverse=False,
-            )
+        field = f'{sort_key}_at'
 
-    return [_to_public_repo(repo) for repo in sorted_repos]
+        def key(row):
+            # Missing dates come last in both directions.
+            stamp = row.get(field)
+            return (stamp is not None if reverse else stamp is None, stamp or '', row['id'])
+
+    if limit == 0:
+        return []
+    if isinstance(canonical_repos, Snapshot):
+        ordered = canonical_repos.ordered(sort_key, key, reverse)
+    else:
+        ordered = sorted(canonical_repos, key=key, reverse=reverse)
+
+    selected = (
+        row for row in ordered
+        if not (filter_forks and row.get('is_fork', False))
+        and (allowed_languages is None or (row.get('language') or '').lower() in allowed_languages)
+    )
+    if limit is not None:
+        selected = islice(selected, min(limit, len(ordered)))
+    return [_to_public_repo(row) for row in selected]
 
 
 def _parse_bool_param(name, default=False):
@@ -244,10 +234,11 @@ class GitHubService:
         self.per_page = per_page
         self.session = session or requests.Session()
         self.headers = {
-            'Authorization': f'token {token}',
             'Accept': 'application/vnd.github.v3+json',
             'User-Agent': 'GitHub-Template-API',
         }
+        if token:
+            self.headers['Authorization'] = f'token {token}'
 
     def fetch_all_repositories(self):
         """Collect a complete public owner snapshot within a single refresh budget."""
@@ -571,7 +562,7 @@ class GitHubService:
 
 # Initialize GitHub service
 github_service = None
-if GITHUB_TOKEN and GITHUB_USERNAME:
+if GITHUB_USERNAME:
     github_service = GitHubService(GITHUB_TOKEN, GITHUB_USERNAME)
 
 
@@ -588,8 +579,9 @@ def _snapshot_response(snapshot, key, repos):
     return response
 
 
-def _repository_snapshot(force_refresh):
-    service = github_service
+def _repository_snapshot(force_refresh, service=None):
+    if service is None:
+        service = github_service
     return repo_cache.read(service.fetch_all_repositories, force_refresh,
                            owner=(service, service.username.casefold()))
 
@@ -626,7 +618,7 @@ def get_repositories():
 
     if not github_service:
         return jsonify({
-            'error': 'GitHub service not configured. Please set GITHUB_TOKEN and GITHUB_USERNAME environment variables.'
+            'error': 'GitHub service not configured. Please set GITHUB_USERNAME.'
         }), 500
 
     try:
@@ -648,18 +640,14 @@ def get_repositories():
             )
 
         snapshot = _repository_snapshot(force_refresh)
-        canonical_repos = snapshot.data
-
         repos = filter_and_sort_repositories(
-            canonical_repos,
+            snapshot,
             filter_forks=not include_forks,
             filter_languages=languages,
             sort=sort,
             direction=direction,
+            limit=limit,
         )
-
-        if limit is not None:
-            repos = repos[:limit]
 
         return _snapshot_response(snapshot, 'repositories', repos)
 
@@ -674,6 +662,52 @@ def get_repositories():
     except Exception as e:
         logger.error("Error in get_repositories: %s", str(e))
         return jsonify({'error': str(e)}), 500
+
+
+@app.get('/api/portfolio')
+def get_portfolio():
+    """A small, ordered public feed or a portable HTML page."""
+    service = github_service
+    if not service:
+        return jsonify(error='Set GITHUB_USERNAME to a public profile.'), 503
+    try:
+        selection = parse_selection(request.args.getlist('select'))
+        limit = _parse_limit_param(default=len(selection) or 6)
+        if limit > 12:
+            raise ValueError('The portfolio supports at most 12 projects.')
+        output = request.args.get('format', 'json')
+        if output not in ('json', 'html'):
+            raise ValueError('Use format=json or format=html.')
+        snapshot = _repository_snapshot(_parse_bool_param('force_refresh'), service)
+        if snapshot.partial:
+            raise GitHubAPIError('The full project list is unavailable.')
+        projects = select_projects(snapshot, service.username, selection, limit)
+    except (ValueError, GitHubAPIError) as exc:
+        status = 400
+        if isinstance(exc, PortfolioChoiceError):
+            status = 422
+        elif isinstance(exc, GitHubTimeoutError):
+            status = 504
+        elif isinstance(exc, GitHubAPIError):
+            status = 502
+        response = jsonify(error=str(exc))
+        response.cache_control.no_store = True
+        return response, status
+
+    # Cache hits and cold reads represent the same document. Keep the per-request
+    # flag out of that representation so a conditional GET can match immediately.
+    data = dict(owner=service.username, projects=projects, count=len(projects),
+                last_updated=snapshot.last_updated.isoformat(), stale=snapshot.stale)
+    if output == 'html':
+        response = make_response(render_template('portfolio.html', **data))
+    else:
+        response = jsonify(data)
+    if snapshot.stale:
+        response.cache_control.no_store = True
+        return response
+    response.cache_control.no_cache = True
+    response.add_etag()
+    return response.make_conditional(request)
 
 
 @app.route('/api/repositories/<repo_name>/languages', methods=['GET'])
@@ -752,6 +786,8 @@ def get_pinned_repositories():
     try:
         force_refresh = _parse_bool_param('force_refresh', default=False)
         service = github_service
+        if not service.token:
+            return jsonify({'error': 'Profile pins require a configured GitHub token.'}), 503
         snapshot = pinned_cache.read(service.get_pinned_repositories, force_refresh,
                                      owner=(service, service.username.casefold()))
         pinned_repos = snapshot.data
@@ -804,16 +840,9 @@ def get_featured_repositories():
         force_refresh = _parse_bool_param('force_refresh', default=False)
 
         snapshot = _repository_snapshot(force_refresh)
-        canonical_repos = snapshot.data
-
-        non_fork_repos = [r for r in canonical_repos if not r.get('is_fork', False)]
-
-        # Sort by stars and recent activity for featured display
-        featured_repos = sorted(
-            non_fork_repos,
-            key=lambda r: (r['stars'], r.get('updated_at') or ''),
-            reverse=True,
-        )[:limit]
+        ranked = snapshot.ordered('featured', lambda row: (row['stars'], row.get('updated_at') or ''))
+        featured_repos = islice((row for row in ranked if not row.get('is_fork', False)),
+                                min(limit, len(ranked)))
 
         # Format for website display
         formatted_repos = []
@@ -844,12 +873,8 @@ def get_featured_repositories():
 
 
 if __name__ == '__main__':
-    # Check if required environment variables are set
-    if not GITHUB_TOKEN or not GITHUB_USERNAME:
-        logger.warning("GITHUB_TOKEN and GITHUB_USERNAME must be set in environment variables")
-        print("⚠️  Please create a .env file with your GitHub credentials:")
-        print("   GITHUB_TOKEN=your_github_token")
-        print("   GITHUB_USERNAME=your_github_username")
+    if not GITHUB_USERNAME:
+        logger.warning("Set GITHUB_USERNAME to the public profile to display.")
 
     app.run(
         host='0.0.0.0',
