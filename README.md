@@ -139,40 +139,29 @@ Returns programming languages used in a specific repository.
 
 ## 🌐 Frontend Integration
 
-### JavaScript Example
+### Same-origin JavaScript consumer
+
+Run this in a module script on a page with `<p id="status"></p><ul id="projects"></ul>`.
+The backend holds the GitHub credentials. Keep the existing list on errors or incomplete results.
 
 ```javascript
-// Fetch featured repositories for your website
-async function loadFeaturedProjects() {
-  try {
-    const response = await fetch('http://localhost:5001/api/featured?limit=6');
-    const data = await response.json();
-    
-    const projectsContainer = document.getElementById('projects');
-    
-    data.featured_repositories.forEach(repo => {
-      const projectCard = `
-        <div class="project-card">
-          <h3><a href="${repo.url}" target="_blank">${repo.name}</a></h3>
-          <p>${repo.description}</p>
-          <div class="project-meta">
-            <span class="language">${repo.language || 'N/A'}</span>
-            <span class="stars">⭐ ${repo.stars}</span>
-          </div>
-          <div class="topics">
-            ${repo.topics.map(topic => `<span class="topic">${topic}</span>`).join('')}
-          </div>
-        </div>
-      `;
-      projectsContainer.innerHTML += projectCard;
-    });
-  } catch (error) {
-    console.error('Failed to load projects:', error);
-  }
+const status = document.querySelector('#status');
+try {
+  const response = await fetch('/api/featured?limit=4');
+  if (!response.ok) throw new Error('Projects unavailable');
+  const { featured_repositories, stale, partial, last_updated } = await response.json();
+  if (partial) throw new Error('Incomplete list');
+  const items = featured_repositories.map(repo => {
+    const item = document.createElement('li');
+    item.textContent = repo.name + ' (' + repo.stars + ' stars)';
+    return item;
+  });
+  document.querySelector('#projects').replaceChildren(...items);
+  const when = new Date(last_updated).toLocaleString();
+  status.textContent = stale ? 'Refresh failed. Showing projects from ' + when : 'Updated ' + when;
+} catch (error) {
+  status.textContent = 'Could not load all projects. Try again later.';
 }
-
-// Load projects when page loads
-document.addEventListener('DOMContentLoaded', loadFeaturedProjects);
 ```
 
 ### React Example
@@ -186,8 +175,12 @@ function FeaturedProjects() {
 
   useEffect(() => {
     fetch('http://localhost:5001/api/featured?limit=6')
-      .then(res => res.json())
+      .then(res => {
+        if (!res.ok) throw new Error('Projects unavailable');
+        return res.json();
+      })
       .then(data => {
+        if (data.partial) throw new Error('Incomplete list');
         setProjects(data.featured_repositories);
         setLoading(false);
       })
@@ -239,15 +232,18 @@ function FeaturedProjects() {
 - `PORT`: Port to run the server on (default: 5001)
 - `GITHUB_API_TIMEOUT`: Upstream GitHub HTTP timeout in seconds (default: 10)
 - `GITHUB_MAX_PAGES`: Maximum repository pages fetched per refresh (default: 20)
-- `CACHE_TTL_SECONDS`: In-memory cache TTL in seconds (default: 1800)
+- `REFRESH_TIMEOUT_SECONDS` bounds a refresh and its waiting callers (default 20 seconds). Each page gets at most the remaining budget. Late responses are discarded. A blocking HTTP read can still finish after the deadline.
+- `CACHE_TTL_SECONDS` controls freshness (default 1800 seconds).
+- `CACHE_STALE_SECONDS` allows fallback for 120 seconds after expiry by default. Set it to 0 to disable fallback after expiry.
 
-### Caching
+### Snapshot behavior
 
-The API includes built-in caching to avoid hitting GitHub's rate limits:
-- Canonical repository snapshot: all owner repository pages are fetched once and cached for 30 minutes (`CACHE_TTL_SECONDS`), then filtered and sorted in memory for `/api/repositories` and `/api/featured` (including empty results)
-- Pinned repositories (`/api/pinned`) are cached with the same TTL
-- Force refresh: Use `force_refresh=true` parameter on `/api/repositories`, `/api/featured`, or `/api/pinned`
-- In production: Consider using Redis for distributed caching
+`/api/repositories` and `/api/featured` share one complete public owner list. Filtering, sorting, fork selection and limits run after lookup. `/api/pinned` has a separate snapshot of the configured profile's public pins. Empty lists are valid. Each worker keeps its own snapshots and limits.
+
+- **Refreshes** share one upstream fetch per snapshot when callers overlap. Ordinary reads can keep using a fresh list during a forced refresh. While fresh, `force_refresh=true` allows two extra fetches per rolling 30 seconds. Further calls reuse the snapshot.
+- **Freshness** uses the top-level `last_updated` UTC timestamp of the last complete fetch. `cached` is true for reused results, including callers that joined another refresh. A project's own update date is separate.
+- **Failures** pause retries for 10 seconds, including forced requests. A usable previous snapshot returns HTTP 200 with `stale: true`, `cached: true` and its original timestamp. Failures never extend its lifetime. Without usable data the API returns 502 for upstream errors or 504 for timeouts.
+- **Incomplete pagination** never replaces a snapshot. For compatibility, a cold page cap or repeated page can return HTTP 200 with the available rows, `partial: true`, `cached: false` and `last_updated: null`. These rows are discarded after the request. Check `partial` before displaying a complete list. Stale and partial responses carry `Cache-Control: no-store`.
 
 ## 🚀 Deployment
 

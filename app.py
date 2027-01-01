@@ -2,13 +2,14 @@ from flask import Flask, jsonify, request
 from flask_cors import CORS
 import base64
 import logging
+import math
 import os
-import threading
 import time
-from datetime import datetime, timedelta
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from dotenv import load_dotenv
 import requests
+
+from snapshot import GitHubAPIError, GitHubTimeoutError, IncompletePagination, TTLCache
 
 # Load environment variables
 load_dotenv()
@@ -25,15 +26,15 @@ logger = logging.getLogger(__name__)
 def _parse_positive_float(value, default):
     try:
         parsed = float(value)
-        return parsed if parsed > 0 else default
+        return parsed if math.isfinite(parsed) and parsed > 0 else default
     except (TypeError, ValueError):
         return default
 
 
-def _parse_positive_int(value, default):
+def _parse_int(value, default, minimum=1):
     try:
         parsed = int(value)
-        return parsed if parsed > 0 else default
+        return parsed if parsed >= minimum else default
     except (TypeError, ValueError):
         return default
 
@@ -43,8 +44,10 @@ GITHUB_TOKEN = os.getenv('GITHUB_TOKEN')
 GITHUB_USERNAME = os.getenv('GITHUB_USERNAME')
 GITHUB_API_BASE = 'https://api.github.com'
 DEFAULT_REQUEST_TIMEOUT = _parse_positive_float(os.getenv('GITHUB_API_TIMEOUT'), 10.0)
-DEFAULT_MAX_PAGES = _parse_positive_int(os.getenv('GITHUB_MAX_PAGES'), 20)
-DEFAULT_CACHE_TTL_SECONDS = _parse_positive_int(os.getenv('CACHE_TTL_SECONDS'), 30 * 60)
+DEFAULT_MAX_PAGES = _parse_int(os.getenv('GITHUB_MAX_PAGES'), 20)
+DEFAULT_CACHE_TTL_SECONDS = _parse_int(os.getenv('CACHE_TTL_SECONDS'), 30 * 60)
+REFRESH_SECONDS = _parse_positive_float(os.getenv('REFRESH_TIMEOUT_SECONDS'), 20.0)
+STALE_SECONDS = _parse_int(os.getenv('CACHE_STALE_SECONDS'), 120, minimum=0)
 REPOS_PER_PAGE = 100
 
 VALID_SORTS = ('updated', 'created', 'pushed', 'full_name')
@@ -70,89 +73,10 @@ PUBLIC_REPO_FIELDS = (
 )
 
 
-class GitHubAPIError(Exception):
-    """Raised when an upstream GitHub API request fails."""
-
-
-class GitHubTimeoutError(GitHubAPIError):
-    """Raised when an upstream GitHub API request times out."""
-
-
-class TTLCache:
-    """Thread-safe in-memory TTL cache that properly caches empty values (e.g. [])."""
-
-    def __init__(self, ttl_seconds=DEFAULT_CACHE_TTL_SECONDS, clock=time.monotonic):
-        self.ttl_seconds = ttl_seconds
-        self._clock = clock
-        self._lock = threading.Lock()
-        self._fetch_lock = threading.Lock()
-        self._data = None
-        self._last_updated = None
-        self._expires_at = None
-
-    @property
-    def cache_duration(self):
-        return timedelta(seconds=self.ttl_seconds)
-
-    @property
-    def last_updated(self):
-        with self._lock:
-            return self._last_updated
-
-    def is_valid(self):
-        with self._lock:
-            return (
-                self._data is not None
-                and self._expires_at is not None
-                and self._clock() < self._expires_at
-            )
-
-    def get(self):
-        with self._lock:
-            if (
-                self._data is not None
-                and self._expires_at is not None
-                and self._clock() < self._expires_at
-            ):
-                return self._data, self._last_updated
-            return None, None
-
-    def set(self, data):
-        now_dt = datetime.now()
-        expires_at = self._clock() + self.ttl_seconds
-        with self._lock:
-            self._data = data
-            self._last_updated = now_dt
-            self._expires_at = expires_at
-        return now_dt
-
-    def clear(self):
-        with self._lock:
-            self._data = None
-            self._last_updated = None
-            self._expires_at = None
-
-    def get_or_fetch(self, fetcher, force_refresh=False):
-        """Return (data, used_cache, last_updated), avoiding duplicate refreshes."""
-        if not force_refresh:
-            cached_data, cached_updated = self.get()
-            if cached_data is not None:
-                return cached_data, True, cached_updated
-
-        with self._fetch_lock:
-            if not force_refresh:
-                cached_data, cached_updated = self.get()
-                if cached_data is not None:
-                    return cached_data, True, cached_updated
-
-            fresh_data = fetcher()
-            updated_at = self.set(fresh_data)
-            return fresh_data, False, updated_at
-
-
-# Canonical caches for storing upstream GitHub data (in production, use Redis or similar)
-repo_cache = TTLCache(ttl_seconds=DEFAULT_CACHE_TTL_SECONDS)
-pinned_cache = TTLCache(ttl_seconds=DEFAULT_CACHE_TTL_SECONDS)
+repo_cache = TTLCache(DEFAULT_CACHE_TTL_SECONDS, stale_seconds=STALE_SECONDS,
+                      refresh_seconds=REFRESH_SECONDS)
+pinned_cache = TTLCache(DEFAULT_CACHE_TTL_SECONDS, stale_seconds=STALE_SECONDS,
+                        refresh_seconds=REFRESH_SECONDS)
 
 
 def clear_caches():
@@ -308,7 +232,11 @@ class GitHubService:
         max_pages=DEFAULT_MAX_PAGES,
         per_page=REPOS_PER_PAGE,
         session=None,
+        refresh_seconds=REFRESH_SECONDS,
+        clock=time.monotonic,
     ):
+        self.refresh_seconds = refresh_seconds
+        self._clock = clock
         self.token = token
         self.username = username
         self.timeout = timeout
@@ -322,92 +250,93 @@ class GitHubService:
         }
 
     def fetch_all_repositories(self):
-        """
-        Fetch all owner repositories across all GitHub API pages.
-
-        Follows RFC 5988 Link rel="next" headers when present and falls back to
-        page-number pagination when Link headers are omitted, bounded by max_pages.
-        """
+        """Collect a complete public owner snapshot within a single refresh budget."""
         url = f"{GITHUB_API_BASE}/users/{self.username}/repos"
-        page = 1
-        params = {
-            'type': 'owner',
-            'sort': 'updated',
-            'direction': 'desc',
-            'per_page': self.per_page,
-            'page': page,
-        }
-
+        deadline = self._clock() + self.refresh_seconds
         all_repos = []
         seen_ids = set()
-        visited_requests = set()
-
         try:
-            for _ in range(self.max_pages):
-                request_key = (url, tuple(sorted(params.items())) if params else ())
-                if request_key in visited_requests:
-                    logger.warning("Stopping pagination after encountering repeated URL: %s", url)
-                    break
-                visited_requests.add(request_key)
-
+            for page in range(1, self.max_pages + 1):
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    raise GitHubTimeoutError("Repository refresh deadline exceeded")
+                # Rebuild every request from trusted owner parameters, even for Link pages.
                 response = self.session.get(
-                    url,
-                    headers=self.headers,
-                    params=params,
-                    timeout=self.timeout,
+                    url, headers=self.headers, allow_redirects=False,
+                    params={'type': 'owner', 'sort': 'updated', 'direction': 'desc',
+                            'per_page': self.per_page, 'page': page},
+                    timeout=min(self.timeout, remaining),
                 )
                 response.raise_for_status()
-
-                page_repos = response.json()
-                if not isinstance(page_repos, list):
+                if response.status_code != 200:
+                    raise GitHubAPIError("Unexpected GitHub repository page status")
+                rows = response.json()
+                if not isinstance(rows, list) or len(rows) > self.per_page:
                     raise GitHubAPIError("Unexpected GitHub repositories response format")
 
-                for repo in page_repos:
-                    if repo.get('private'):
+                for repo in rows:
+                    if repo['private'] is True:
                         continue
-                    repo_id = repo['id']
-                    if repo_id in seen_ids:
-                        continue
-                    seen_ids.add(repo_id)
-                    all_repos.append(_normalize_repo(repo))
+                    if repo['private'] is not False or not self._valid_owner_repo(repo):
+                        raise GitHubAPIError("Invalid public owner repository")
+                    if repo['id'] not in seen_ids:
+                        seen_ids.add(repo['id'])
+                        all_repos.append(_normalize_repo(repo))
 
-                next_link = (getattr(response, 'links', None) or {}).get('next', {}).get('url')
-                if next_link:
-                    if urlsplit(next_link)[:2] != urlsplit(GITHUB_API_BASE)[:2]:
-                        raise GitHubAPIError("Unexpected GitHub pagination origin")
-                    url = next_link
-                    params = None
-                    page += 1
-                    continue
+                if self._clock() >= deadline:
+                    raise GitHubTimeoutError("Repository refresh deadline exceeded")
+                if not self._has_next_page(response, url, page, len(rows), all_repos):
+                    return all_repos
 
-                headers = getattr(response, 'headers', None) or {}
-                has_link_header = any(k.lower() == 'link' for k in headers.keys()) or bool(
-                    getattr(response, 'links', None)
-                )
-                if has_link_header:
-                    break
-
-                if len(page_repos) < self.per_page:
-                    break
-
-                page += 1
-                url = f"{GITHUB_API_BASE}/users/{self.username}/repos"
-                params = {
-                    'type': 'owner',
-                    'sort': 'updated',
-                    'direction': 'desc',
-                    'per_page': self.per_page,
-                    'page': page,
-                }
-
-            return all_repos
-
+            raise IncompletePagination("GitHub page limit exceeded", all_repos)
         except requests.exceptions.Timeout as e:
-            logger.error("Timeout fetching repositories after %ss: %s", self.timeout, str(e))
-            raise GitHubTimeoutError(f"Timed out fetching repositories from GitHub: {str(e)}") from e
+            raise GitHubTimeoutError("Timed out fetching repositories from GitHub") from e
         except requests.exceptions.RequestException as e:
-            logger.error("Error fetching repositories: %s", str(e))
-            raise GitHubAPIError(f"Failed to fetch repositories: {str(e)}") from e
+            raise GitHubAPIError("Failed to fetch repositories from GitHub") from e
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            raise GitHubAPIError("Malformed GitHub repository page") from e
+
+    def _has_next_page(self, response, url, page, row_count, collected):
+        links = getattr(response, 'links', {})
+        if not isinstance(links, dict):
+            raise GitHubAPIError("Invalid GitHub pagination links")
+        if not links:
+            if any(key.lower() == 'link' for key in getattr(response, 'headers', {})):
+                raise GitHubAPIError("Malformed GitHub pagination links")
+            return row_count == self.per_page
+
+        if 'next' not in links:
+            if 'prev' not in links or page == 1 or 'last' in links:
+                raise GitHubAPIError("Incomplete GitHub pagination links")
+            return False
+
+        target = urlsplit(links['next']['url'])
+        query = parse_qs(target.query, keep_blank_values=True)
+        if (target[:2] != urlsplit(url)[:2]
+                or target.path.casefold() != urlsplit(url).path.casefold()
+                or target.fragment or not row_count
+                or query.get('type', ['owner']) != ['owner']
+                or query.get('per_page', [str(self.per_page)]) != [str(self.per_page)]):
+            raise GitHubAPIError("Unexpected GitHub pagination target")
+        if query.get('page') == [str(page)]:
+            raise IncompletePagination("Repeated GitHub page", collected)
+        if query.get('page') != [str(page + 1)]:
+            raise GitHubAPIError("Non-sequential GitHub pagination")
+        return True
+
+    def _valid_owner_repo(self, repo):
+        owner = self.username.casefold()
+        return (
+            repo['full_name'].casefold() == f"{owner}/{repo['name'].casefold()}"
+            and repo.get('owner', {}).get('login', owner).casefold() == owner
+            and isinstance(repo['id'], int)
+            and isinstance(repo['stargazers_count'], int)
+            and isinstance(repo['forks_count'], int)
+            and isinstance(repo.get('fork', False), bool)
+            and (repo.get('topics') is None or isinstance(repo['topics'], list))
+            and all(repo.get(key) is None or isinstance(repo[key], str)
+                    for key in ('language', 'updated_at', 'created_at', 'pushed_at'))
+        )
 
     def fetch_repositories(
         self,
@@ -556,13 +485,16 @@ class GitHubService:
                     'variables': {'username': self.username},
                 },
                 headers=graphql_headers,
-                timeout=self.timeout,
+                timeout=min(self.timeout, self.refresh_seconds),
+                allow_redirects=False,
             )
             response.raise_for_status()
 
+            if response.status_code != 200:
+                raise GitHubAPIError("Unexpected GitHub pinned response status")
             data = response.json()
 
-            if 'errors' in data:
+            if data.get('errors'):
                 logger.error("GraphQL errors: %s", data['errors'])
                 for error in data['errors']:
                     message = (error.get('message') or '').lower()
@@ -572,16 +504,20 @@ class GitHubService:
                         logger.error("Visit: https://github.com/settings/tokens to update your token")
                 raise GitHubAPIError(f"GitHub GraphQL returned errors: {data['errors']}")
 
-            user_data = (data.get('data') or {}).get('user') or {}
-            pinned_items = user_data.get('pinnedItems') or {}
-
-            logger.info("Found %s pinned repositories", pinned_items.get('totalCount', 0))
-
+            user_data = data['data']['user']
+            if user_data is None:
+                return []
+            pinned_items = user_data['pinnedItems']
+            edges = pinned_items['edges']
+            if not isinstance(edges, list) or len(edges) != pinned_items['totalCount']:
+                raise GitHubAPIError("Incomplete GitHub pinned results")
             pinned_repos = []
-            for edge in pinned_items.get('edges') or []:
-                if not edge or not edge.get('node'):
-                    continue
+            for edge in edges:
                 repo = edge['node']
+                if repo['isPrivate'] is True:
+                    continue
+                if repo['isPrivate'] is not False:
+                    raise GitHubAPIError("Unknown pinned repository visibility")
 
                 topics = [
                     topic_edge['node']['topic']['name']
@@ -623,6 +559,8 @@ class GitHubService:
 
             return pinned_repos
 
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            raise GitHubAPIError("Malformed GitHub pinned results") from e
         except requests.exceptions.Timeout as e:
             logger.error("Timeout fetching pinned repositories: %s", str(e))
             raise GitHubTimeoutError(f"Timed out fetching pinned repositories from GitHub: {str(e)}") from e
@@ -642,19 +580,23 @@ def is_cache_valid():
     return repo_cache.is_valid()
 
 
-def get_cached_repositories(force_refresh=False):
-    """Fetch or reuse the canonical owner repository list from repo_cache."""
-    if force_refresh:
-        logger.info("Force refreshing canonical repository cache from GitHub")
-    elif repo_cache.is_valid():
-        logger.info("Returning cached canonical repository data")
-    else:
-        logger.info("Fetching fresh canonical repository data from GitHub")
+def _snapshot_response(snapshot, key, repos):
+    response = jsonify({key: repos, 'count': len(repos), **snapshot.metadata()})
+    # A downstream cache must not extend the fallback window or replay a partial list.
+    if snapshot.partial or snapshot.stale:
+        response.cache_control.no_store = True
+    return response
 
-    return repo_cache.get_or_fetch(
-        github_service.fetch_all_repositories,
-        force_refresh=force_refresh,
-    )
+
+def _repository_snapshot(force_refresh):
+    service = github_service
+    return repo_cache.read(service.fetch_all_repositories, force_refresh,
+                           owner=(service, service.username.casefold()))
+
+
+def get_cached_repositories(force_refresh=False):
+    """Keep the original Python helper's three-value return contract."""
+    return _repository_snapshot(force_refresh).as_tuple()
 
 
 @app.route('/')
@@ -705,9 +647,8 @@ def get_repositories():
                 f"Invalid 'direction' parameter '{direction}'. Must be one of: {', '.join(VALID_DIRECTIONS)}"
             )
 
-        canonical_repos, used_cache, last_updated = get_cached_repositories(
-            force_refresh=force_refresh
-        )
+        snapshot = _repository_snapshot(force_refresh)
+        canonical_repos = snapshot.data
 
         repos = filter_and_sort_repositories(
             canonical_repos,
@@ -720,12 +661,7 @@ def get_repositories():
         if limit is not None:
             repos = repos[:limit]
 
-        return jsonify({
-            'repositories': repos,
-            'count': len(repos),
-            'cached': used_cache,
-            'last_updated': last_updated.isoformat() if last_updated else None,
-        })
+        return _snapshot_response(snapshot, 'repositories', repos)
 
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
@@ -815,16 +751,14 @@ def get_pinned_repositories():
 
     try:
         force_refresh = _parse_bool_param('force_refresh', default=False)
-        pinned_repos, used_cache, last_updated = pinned_cache.get_or_fetch(
-            github_service.get_pinned_repositories,
-            force_refresh=force_refresh,
-        )
+        service = github_service
+        snapshot = pinned_cache.read(service.get_pinned_repositories, force_refresh,
+                                     owner=(service, service.username.casefold()))
+        pinned_repos = snapshot.data
 
         # Format for website display
         formatted_repos = []
         for repo in pinned_repos:
-            if repo['is_private']:
-                continue
             formatted_repos.append({
                 'name': repo['name'],
                 'description': repo['description'] or 'No description available',
@@ -840,12 +774,7 @@ def get_pinned_repositories():
                 'is_pinned': True,
             })
 
-        return jsonify({
-            'pinned_repositories': formatted_repos,
-            'count': len(formatted_repos),
-            'cached': used_cache,
-            'last_updated': last_updated.isoformat() if last_updated else None,
-        })
+        return _snapshot_response(snapshot, 'pinned_repositories', formatted_repos)
 
     except GitHubTimeoutError as e:
         logger.error("Timeout in get_pinned_repositories: %s", str(e))
@@ -874,9 +803,8 @@ def get_featured_repositories():
         limit = _parse_limit_param(default=6)
         force_refresh = _parse_bool_param('force_refresh', default=False)
 
-        canonical_repos, used_cache, last_updated = get_cached_repositories(
-            force_refresh=force_refresh
-        )
+        snapshot = _repository_snapshot(force_refresh)
+        canonical_repos = snapshot.data
 
         non_fork_repos = [r for r in canonical_repos if not r.get('is_fork', False)]
 
@@ -900,12 +828,7 @@ def get_featured_repositories():
                 'last_updated': repo['updated_at'],
             })
 
-        return jsonify({
-            'featured_repositories': formatted_repos,
-            'count': len(formatted_repos),
-            'cached': used_cache,
-            'last_updated': last_updated.isoformat() if last_updated else None,
-        })
+        return _snapshot_response(snapshot, 'featured_repositories', formatted_repos)
 
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
