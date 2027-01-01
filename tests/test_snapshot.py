@@ -2,6 +2,7 @@
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import json
 from threading import Event
 import unittest
 from unittest.mock import patch
@@ -17,10 +18,11 @@ FEATURED = "/api/featured"
 PINNED = "/api/pinned"
 FORCE = "?force_refresh=true"
 OWNER_URL = "https://api.github.com/users/synthetic-dev/repos"
+LINK_URL = "https://api.github.com/user/4242/repos"  # GitHub links by account number
 
 
 def page(rows, next_page):
-    return FakeResponse(rows, links={"next": {"url": f"{OWNER_URL}?page={next_page}"}})
+    return FakeResponse(rows, links={"next": {"url": f"{LINK_URL}?page={next_page}"}})
 
 
 def pins(total=0):
@@ -179,6 +181,8 @@ class SnapshotTests(unittest.TestCase):
         ]
         for url in ("https://elsewhere.invalid/repos?page=2",
                     "https://api.github.com/users/different/repos?page=2",
+                    "https://api.github.com/user/4242/starred?page=2",
+                    "https://api.github.com/user/synthetic-dev/repos?page=2",
                     OWNER_URL + "?page=2&type=all", OWNER_URL + "?page=2&page=3"):
             pages.append(FakeResponse([row], links={"next": {"url": url}}))
         for response in pages:
@@ -190,6 +194,32 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(len(self.session.calls), len(pages))
         self.assertTrue(all(c["url"] == OWNER_URL and c["params"]["type"] == "owner"
                             for c in self.session.calls))
+
+    def test_follows_the_link_header_github_really_sends(self):
+        # Header text as returned for /users/NAME/repos, with only the ID changed.
+        # A real Response parses it, so this covers requests' own link parsing too.
+        query = "type=owner&sort=updated&direction=desc&per_page=100&page="
+        rels = {
+            1: (("next", 2), ("last", 3)),
+            2: (("prev", 1), ("next", 3), ("last", 3), ("first", 1)),
+            3: (("prev", 2), ("first", 1)),
+        }
+
+        def github(url, params, **kwargs):
+            number = params["page"]
+            response = requests.Response()
+            response.status_code = 200
+            response._content = json.dumps([make_repo(number, f"repo-{number}")]).encode()
+            response.headers["Link"] = ", ".join(
+                f'<{LINK_URL}?{query}{target}>; rel="{rel}"' for rel, target in rels[number])
+            return response
+
+        self.session._get_handler = github
+        body = self.read(REPOS)
+        self.assertEqual(body["count"], 3)
+        self.assertFalse(body["partial"])
+        self.assertEqual([c["params"]["page"] for c in self.session.calls], [1, 2, 3])
+        self.assertTrue(all(c["url"] == OWNER_URL for c in self.session.calls))
 
     def test_budget_shrinks_and_late_completion_cannot_publish(self):
         def delayed(url, params, **kwargs):

@@ -5,6 +5,7 @@ from itertools import islice
 import logging
 import math
 import os
+import re
 import time
 from urllib.parse import parse_qs, urlsplit
 from dotenv import load_dotenv
@@ -303,8 +304,12 @@ class GitHubService:
 
         target = urlsplit(links['next']['url'])
         query = parse_qs(target.query, keep_blank_values=True)
+        # GitHub answers /users/NAME/repos with links to /user/ID/repos. The link
+        # is only checked, never followed: every page is requested by name.
+        same_list = (target.path.casefold() == urlsplit(url).path.casefold()
+                     or re.fullmatch(r'/user/[0-9]+/repos', target.path))
         if (target[:2] != urlsplit(url)[:2]
-                or target.path.casefold() != urlsplit(url).path.casefold()
+                or not same_list
                 or target.fragment or not row_count
                 or query.get('type', ['owner']) != ['owner']
                 or query.get('per_page', [str(self.per_page)]) != [str(self.per_page)]):

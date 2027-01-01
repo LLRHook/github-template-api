@@ -186,14 +186,14 @@ def make_paginated_repo_handler(repos, use_link_headers=True):
         if use_link_headers:
             if end < len(repos):
                 next_url = (
-                    f"https://api.github.com/users/synthetic-dev/repos"
+                    f"https://api.github.com/user/4242/repos"
                     f"?type=owner&per_page={per_page}&page={page + 1}"
                 )
                 links["next"] = {"url": next_url, "rel": "next"}
                 resp_headers["Link"] = f'<{next_url}>; rel="next"'
             elif len(repos) > per_page and page > 1:
                 prev_url = (
-                    f"https://api.github.com/users/synthetic-dev/repos"
+                    f"https://api.github.com/user/4242/repos"
                     f"?type=owner&per_page={per_page}&page={page - 1}"
                 )
                 links["prev"] = {"url": prev_url, "rel": "prev"}
@@ -467,7 +467,7 @@ class PortfolioAPITestCase(unittest.TestCase):
                 page = int(params.get("page", 1))
             else:
                 page = int(parse_qs(urlparse(url).query).get("page", [1])[0])
-            next_url = f"https://api.github.com/users/synthetic-dev/repos?page={page + 1}"
+            next_url = f"https://api.github.com/user/4242/repos?page={page + 1}"
             return FakeResponse(
                 [make_repo(page, f"r-{page}")],
                 200,
@@ -485,7 +485,7 @@ class PortfolioAPITestCase(unittest.TestCase):
 
         # Circular Link header stops as soon as URL repeats
         app_module.clear_caches()
-        loop_url = "https://api.github.com/users/synthetic-dev/repos?page=2"
+        loop_url = "https://api.github.com/user/4242/repos?page=2"
         circular_session = FakeSession(
             get_handler=lambda url, **kw: FakeResponse(
                 [make_repo(1, "r-loop")],
